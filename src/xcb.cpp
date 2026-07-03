@@ -3,6 +3,7 @@
 #include <cassert>
 #include <format>
 #include <signal.h>
+#include <span>
 #include <sys/signalfd.h>
 
 using namespace std::string_literals;
@@ -39,9 +40,14 @@ xcb_screen_t* Connection::preferred_screen()
 	return screen_iter.data;
 }
 
-xcb_atom_t Connection::retrieve_atom(std::string_view atom_name)
+xcb_atom_t Connection::retrieve_atom(std::string_view atom_name, bool only_if_exists)
 {
-	xcb_intern_atom_cookie_t cookie = xcb_intern_atom(inner, 0, atom_name.length(), atom_name.data());
+	xcb_intern_atom_cookie_t cookie = xcb_intern_atom(
+		inner,
+		only_if_exists,
+		atom_name.length(),
+		atom_name.data()
+	);
 	xcb_intern_atom_reply_t *reply = xcb_intern_atom_reply(inner, cookie, nullptr);
 	if (not reply)
 		throw std::runtime_error("retrieving atom \"" + std::string(atom_name) + "\" failed");
@@ -112,68 +118,44 @@ char const* protocol_error_description(int error)
 //------------------------------------------------------------------------------
 constexpr static int signals_to_handle[] = {SIGINT, SIGTERM};
 
-struct PollFds
+static sigset_t make_sigset(std::span<int const> signals)
 {
-	constexpr static size_t count = 2;
-	struct pollfd signals;
-	struct pollfd xcb;
-};
+	sigset_t sset;
+	sigemptyset(&sset);
+	for (int signum: signals)
+		sigaddset(&sset, signum);
 
-struct EventLoopState
-{
-	explicit EventLoopState(Connection &conn)
-	{
-		// Block signals in signals_to_handle so we can read them via signalfd
-		sigset_t sset;
-		sigemptyset(&sset);
-		for(int signum: signals_to_handle)
-			sigaddset(&sset, signum);
-
-		if (pthread_sigmask(SIG_SETMASK, &sset, &original_sset) != 0)
-			throw std::runtime_error("pthread_sigmask failed");
-
-		int signal_fd = signalfd(-1, &sset, SFD_NONBLOCK | SFD_CLOEXEC);
-		if (signal_fd == -1)
-			throw std::runtime_error("signalfd failed");
-
-		int conn_fd = xcb_get_file_descriptor(conn.inner);
-		poll_fds = {
-			.signals = {.fd = signal_fd, .events = POLLIN, .revents = 0},
-			.xcb = {.fd = conn_fd, .events = POLLIN, .revents = 0},
-		};
-	}
-
-	~EventLoopState()
-	{
-		pthread_sigmask(SIG_SETMASK, &original_sset, nullptr);
-		close(poll_fds.signals.fd);
-	}
-
-	PollFds poll_fds;
-	sigset_t original_sset;
-};
-
-static void wait_for_events(PollFds &poll_fds)
-{
-	for (;;)
-	{
-		// Wait for either signalfd or xcb to become ready
-		int result = poll((struct pollfd*)&poll_fds, PollFds::count, -1);
-		if (result == -1)
-		{
-			if (errno == EINTR)
-				continue;
-
-			throw std::runtime_error("poll failed");
-		}
-		else
-			break;
-	}
+	return sset;
 }
 
-std::generator<Event> events(Connection &conn)
+EventListener::EventListener(Connection &conn) :
+	conn(conn)
 {
-	EventLoopState state(conn);
+	// Block signals so we can read them via signalfd
+	sigset_t sset = make_sigset(signals_to_handle);
+	if (pthread_sigmask(SIG_SETMASK, &sset, &original_sset) != 0)
+		throw std::runtime_error("pthread_sigmask failed");
+
+	int signal_fd = signalfd(-1, &sset, SFD_NONBLOCK | SFD_CLOEXEC);
+	if (signal_fd == -1)
+		throw std::runtime_error("signalfd failed");
+
+	int conn_fd = xcb_get_file_descriptor(conn.inner);
+	poll_fds = {
+		.signals = {.fd = signal_fd, .events = POLLIN, .revents = 0},
+		.xcb = {.fd = conn_fd, .events = POLLIN, .revents = 0},
+	};
+}
+
+EventListener::~EventListener()
+{
+	pthread_sigmask(SIG_SETMASK, &original_sset, nullptr);
+	close(poll_fds.signals.fd);
+}
+
+std::generator<Event> EventListener::events()
+{
+	EventListener state(conn);
 	for (;;)
 	{
 		wait_for_events(state.poll_fds);
@@ -202,6 +184,24 @@ std::generator<Event> events(Connection &conn)
 				free(event);
 			}
 		}
+	}
+}
+
+void EventListener::wait_for_events(PollFds &poll_fds)
+{
+	for (;;)
+	{
+		// Wait for either signalfd or xcb to become ready
+		int result = poll((struct pollfd*)&poll_fds, PollFds::count, -1);
+		if (result == -1)
+		{
+			if (errno == EINTR)
+				continue;
+
+			throw std::runtime_error("poll failed");
+		}
+		else
+			break;
 	}
 }
 
@@ -253,6 +253,17 @@ void clear_window_wait(xcb::Connection &conn, xcb_window_t window)
 	// effect. xcb_flush() is not enough as it only ensures that the request has been send but does
 	// not wait until it has been processed.
 	xcb_request_check(conn.inner, c);
+}
+
+void set_window_stack_mode(Connection &conn, xcb_window_t window, StackMode mode)
+{
+	xcb_void_cookie_t c = xcb_configure_window_checked(
+		conn.inner,
+		window,
+		XCB_CONFIG_WINDOW_STACK_MODE,
+		(uint32_t const*)&mode
+	);
+	conn.throw_on_error(c, "changing window stack mode failed");
 }
 
 } // namespace: xcb
